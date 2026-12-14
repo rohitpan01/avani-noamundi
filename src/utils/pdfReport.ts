@@ -3,6 +3,7 @@ import type {
   BioReclamationPrescription,
   DispatchedTicket,
   ShiftMetrics,
+  SlimeDamTelemetry,
 } from './complianceMath';
 
 export interface RouteDispatchEntry {
@@ -62,6 +63,7 @@ export async function generateShiftCompliancePdf(params: {
   appliedBioPlan: BioReclamationPrescription | null;
   routeDispatchLogs: RouteDispatchEntry[];
   shiftTimestamp: string;
+  slimeDam?: SlimeDamTelemetry;
 }): Promise<void> {
   const {
     metrics,
@@ -69,6 +71,7 @@ export async function generateShiftCompliancePdf(params: {
     appliedBioPlan,
     routeDispatchLogs,
     shiftTimestamp,
+    slimeDam,
   } = params;
 
   const doc = new jsPDF({
@@ -195,18 +198,38 @@ export async function generateShiftCompliancePdf(params: {
   doc.text('2. Zero-Effluent & Water Compliance Baselines', margin, y);
   y += 12;
 
+  const freeboardLabel = slimeDam ? slimeDam.freeboardMeters.toFixed(2) : '2.4';
+  const turbidityVal = slimeDam ? Math.round(slimeDam.checkDamTurbidityNtu) : 18;
+  const siltPct = slimeDam ? slimeDam.garlandSiltPct : 28;
+  const recycledPct = slimeDam ? slimeDam.processWaterRecycledPct : 94;
+  const slimeStatus = slimeDam ? slimeDam.status : 'Compliant';
+
   doc.setFillColor(255, 253, 249);
   doc.setDrawColor(229, 222, 201);
   doc.roundedRect(margin, y, contentWidth, 44, 6, 6, 'FD');
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(9);
-  doc.setTextColor(30, 107, 82);
-  doc.text('Slime Dam Freeboard: 2.4 m (Safe >= 1.5 m)', margin + 12, y + 18);
-  doc.text('Check-Dam Turbidity: 18 NTU (<= 25 NTU IBM)', margin + 225, y + 18);
+  if (slimeDam && slimeDam.status === 'Overflow Risk') {
+    doc.setTextColor(185, 28, 28);
+  } else if (slimeDam && slimeDam.status === 'Watch') {
+    doc.setTextColor(180, 83, 9);
+  } else {
+    doc.setTextColor(30, 107, 82);
+  }
+  doc.text(
+    `Slime Dam Freeboard: ${freeboardLabel} m (${slimeStatus}; >= 1.5 m)`,
+    margin + 12,
+    y + 18
+  );
+  doc.text(
+    `Check-Dam Turbidity: ${turbidityVal} NTU (<= 25 NTU IBM)`,
+    margin + 255,
+    y + 18
+  );
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(53, 48, 40);
   doc.text(
-    'Recycled Process Water: 94% closed-loop beneficiation return · Zero-Liquid-Discharge Active',
+    `Garland Drain Silt: ${siltPct}% · Recycled Process Water: ${recycledPct}% closed-loop return`,
     margin + 12,
     y + 34
   );

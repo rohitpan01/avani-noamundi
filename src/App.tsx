@@ -9,11 +9,46 @@ import {
   type DashboardTab,
   type WorkspaceMode,
 } from './components/TopHeader';
-import { HAZARD_SCENARIOS, type HazardScenario } from './data/noamundiData';
+import {
+  HAZARD_SCENARIOS,
+  NOAMUNDI_MAP_PINS,
+  type HazardScenario,
+} from './data/noamundiData';
 import type {
   BioReclamationPrescription,
   DispatchedTicket,
 } from './utils/complianceMath';
+
+interface OperationalToast {
+  message: string;
+  actionLabel?: string;
+  targetPinId?: string;
+}
+
+const SCENARIO_TO_PIN_ID: Record<string, string> = {
+  'sector-b-dust': 'pin-sector-b-dust',
+  'bench-4-bund': 'pin-hill2-bench4',
+  'crusher-ppe': 'pin-crusher-station',
+  'garland-drain-silt': 'pin-check-dam-3',
+};
+
+function findMatchingPinIdForScenario(scenario: HazardScenario): string {
+  const direct = SCENARIO_TO_PIN_ID[scenario.id];
+  if (direct) return direct;
+
+  let closestId = NOAMUNDI_MAP_PINS[0].id;
+  let closestDistSq = Infinity;
+  for (const pin of NOAMUNDI_MAP_PINS) {
+    const dLat = pin.position.lat - scenario.coordinates.lat;
+    const dLng = pin.position.lng - scenario.coordinates.lng;
+    const distSq = dLat * dLat + dLng * dLng;
+    if (distSq < closestDistSq) {
+      closestDistSq = distSq;
+      closestId = pin.id;
+    }
+  }
+  return closestId;
+}
 
 export default function App() {
   const [mode, setMode] = useState<WorkspaceMode>('offline');
@@ -29,6 +64,10 @@ export default function App() {
   const [appliedBioPlan, setAppliedBioPlan] =
     useState<BioReclamationPrescription | null>(null);
 
+  const [rainfallMmHr, setRainfallMmHr] = useState<number>(24);
+  const [dewateringPumpActive, setDewateringPumpActive] = useState<boolean>(false);
+  const [siltTrapFlushed, setSiltTrapFlushed] = useState<boolean>(false);
+
   const [routeDispatchLogs, setRouteDispatchLogs] = useState<
     Array<{
       id: string;
@@ -40,7 +79,8 @@ export default function App() {
     }>
   >([]);
 
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toast, setToast] = useState<OperationalToast | null>(null);
+  const [mapTargetPinId, setMapTargetPinId] = useState<string | null>(null);
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
 
   useEffect(() => {
@@ -50,12 +90,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!toastMessage) return;
-    const timer = window.setTimeout(() => setToastMessage(null), 4500);
+    if (!toast) return;
+    const delay = toast.actionLabel ? 7000 : 4500;
+    const timer = window.setTimeout(() => setToast(null), delay);
     return () => window.clearTimeout(timer);
-  }, [toastMessage]);
+  }, [toast]);
 
   function handleApproveDispatch(scenario: HazardScenario) {
+    const matchedPinId = findMatchingPinIdForScenario(scenario);
     setDispatchedTickets((prev) => {
       if (prev.some((t) => t.scenarioId === scenario.id)) return prev;
       const ticketNumber = `NG-${104 + prev.length}`;
@@ -75,18 +117,44 @@ export default function App() {
         finesRecoveredTonnes: scenario.finesRecoveredTonnes,
         dispatchedAt: timeStr,
       };
-      setToastMessage(
-        `Ticket ${ticketNumber} approved & dispatched: ${scenario.ticketLabel}`
-      );
+      setToast({
+        message: `Ticket ${ticketNumber} approved & dispatched: ${scenario.ticketLabel}`,
+        actionLabel: 'Route Tanker on Map →',
+        targetPinId: matchedPinId,
+      });
       return [newTicket, ...prev];
     });
   }
 
   function handleApplyBioPlan(plan: BioReclamationPrescription) {
     setAppliedBioPlan(plan);
-    setToastMessage(
-      `Locked ${plan.areaHectares} ha bio-reclamation plan (+${plan.ibmRatingBoostPoints} IBM pts) into Shift Summary.`
-    );
+    setToast({
+      message: `Locked ${plan.areaHectares} ha bio-reclamation plan (+${plan.ibmRatingBoostPoints} IBM pts) into Shift Summary.`,
+    });
+  }
+
+  function handleToggleDewateringPump() {
+    setDewateringPumpActive((prev) => {
+      const next = !prev;
+      setToast({
+        message: next
+          ? 'Auxiliary pontoon dewatering pump activated (+5,200 m³/hr return to beneficiation).'
+          : 'Auxiliary dewatering pump placed on standby.',
+      });
+      return next;
+    });
+  }
+
+  function handleFlushSiltTrap() {
+    setSiltTrapFlushed((prev) => {
+      const next = !prev;
+      setToast({
+        message: next
+          ? 'Silt Trap #2 flushed — garland drain obstruction cleared & turbidity reduced.'
+          : 'Silt Trap #2 returned to pre-monsoon silt accumulation simulation.',
+      });
+      return next;
+    });
   }
 
   return (
@@ -132,9 +200,9 @@ export default function App() {
             onCustomScenarioAnalyzed={(scenario) => {
               setCustomScenario(scenario);
               setSelectedScenarioId(scenario.id);
-              setToastMessage(
-                `Gemini Vision audit complete: ${scenario.severity} — ${scenario.title}`
-              );
+              setToast({
+                message: `Site photo audit complete: ${scenario.severity} — ${scenario.title}`,
+              });
             }}
             dispatchedTickets={dispatchedTickets}
             onApproveDispatch={handleApproveDispatch}
@@ -143,11 +211,13 @@ export default function App() {
 
         {activeTab === 'map' ? (
           <NoamundiMapTab
+            mode={mode}
+            targetPinId={mapTargetPinId}
             onRouteDispatched={(log) => {
               setRouteDispatchLogs((prev) => [log, ...prev]);
-              setToastMessage(
-                `Dispatched ${log.vehicleRole}: ${log.fromName} → ${log.toName} (${log.distanceText})`
-              );
+              setToast({
+                message: `Dispatched ${log.vehicleRole}: ${log.fromName} → ${log.toName} (${log.distanceText})`,
+              });
             }}
           />
         ) : null}
@@ -160,6 +230,12 @@ export default function App() {
             onAreaChange={setAreaHectares}
             appliedBioPlan={appliedBioPlan}
             onApplyBioPlan={handleApplyBioPlan}
+            rainfallMmHr={rainfallMmHr}
+            dewateringPumpActive={dewateringPumpActive}
+            siltTrapFlushed={siltTrapFlushed}
+            onRainfallChange={setRainfallMmHr}
+            onToggleDewateringPump={handleToggleDewateringPump}
+            onFlushSiltTrap={handleFlushSiltTrap}
           />
         ) : null}
 
@@ -168,28 +244,49 @@ export default function App() {
             dispatchedTickets={dispatchedTickets}
             appliedBioPlan={appliedBioPlan}
             routeDispatchLogs={routeDispatchLogs}
+            rainfallMmHr={rainfallMmHr}
+            dewateringPumpActive={dewateringPumpActive}
+            siltTrapFlushed={siltTrapFlushed}
             onReportDownloaded={() =>
-              setToastMessage('Avani Shift Compliance Report (PDF) downloaded for MEMC handover.')
+              setToast({
+                message:
+                  'Avani Shift Compliance Report (PDF) downloaded for MEMC handover.',
+              })
             }
           />
         ) : null}
       </main>
 
       {/* Non-intrusive Operational Confirmation Toast */}
-      {toastMessage ? (
+      {toast ? (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 max-w-md bg-[#14233C] text-[#FAF7F0] px-4 py-3 rounded-[12px] shadow-xl border border-[#2A3F5F] flex items-center gap-3 no-print"
+          className="fixed bottom-5 right-5 z-50 max-w-lg bg-[#14233C] text-[#FAF7F0] px-4 py-3 rounded-[12px] shadow-xl border border-[#2A3F5F] flex flex-wrap sm:flex-nowrap items-center gap-3 no-print"
         >
           <CheckCircle2
             className="w-4 h-4 text-emerald-400 shrink-0"
             aria-hidden="true"
           />
-          <p className="text-xs font-medium leading-snug">{toastMessage}</p>
+          <p className="text-xs font-medium leading-snug flex-1 min-w-[180px]">
+            {toast.message}
+          </p>
+          {toast.actionLabel && toast.targetPinId ? (
+            <button
+              type="button"
+              onClick={() => {
+                setMapTargetPinId(toast.targetPinId ?? null);
+                setActiveTab('map');
+                setToast(null);
+              }}
+              className="px-3 py-1.5 min-h-[34px] rounded-[8px] bg-[#E8C58E] hover:bg-[#DFB675] text-[#14233C] text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            >
+              {toast.actionLabel}
+            </button>
+          ) : null}
           <button
             type="button"
-            onClick={() => setToastMessage(null)}
+            onClick={() => setToast(null)}
             aria-label="Dismiss notification"
             className="text-slate-300 hover:text-white p-1 rounded cursor-pointer shrink-0"
           >

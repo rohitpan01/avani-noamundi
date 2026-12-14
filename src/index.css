@@ -18,6 +18,36 @@
   }
 }
 
+@keyframes slime-wave {
+  0%, 100% {
+    transform: translateX(0px);
+  }
+  50% {
+    transform: translateX(-16px);
+  }
+}
+
+.animate-slime-wave {
+  animation: slime-wave 4.5s ease-in-out infinite;
+}
+
+@keyframes route-dash {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+
+.animate-route-dash {
+  animation: route-dash 1.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-slime-wave,
+  .animate-route-dash {
+    animation: none;
+  }
+}
+
 @media print {
   @page {
     size: auto;

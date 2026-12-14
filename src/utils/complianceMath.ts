@@ -37,6 +37,175 @@ export interface ShiftMetrics {
   ibmStarReadiness: number;
 }
 
+export type SlimeDamStatus = 'Compliant' | 'Watch' | 'Overflow Risk';
+
+export interface SlimeDamTelemetry {
+  rainfallMmHr: number;
+  dewateringPumpActive: boolean;
+  siltTrapFlushed: boolean;
+  runoffM3Hr: number;
+  netInflowM3Hr: number;
+  freeboardMeters: number;
+  garlandSiltPct: number;
+  checkDamTurbidityNtu: number;
+  processWaterRecycledPct: number;
+  timeToOverflowMins: number | null;
+  status: SlimeDamStatus;
+}
+
+export interface SlopeStabilityMetrics {
+  slopeAngleDeg: number;
+  areaHectares: number;
+  slopeSurfaceAreaM2: number;
+  dryFos: number;
+  monsoonUnreinforcedFos: number;
+  bioReinforcedFos: number;
+  monsoonBareCritical: boolean;
+  bioReinforcedSafe: boolean;
+}
+
+export function calculateSlimeDamHydrology(
+  rainfallMmHr: number,
+  dewateringPumpActive: boolean,
+  siltTrapFlushed: boolean
+): SlimeDamTelemetry {
+  const clampedRain = Math.min(120, Math.max(0, Number(rainfallMmHr) || 0));
+
+  // Rational Runoff Q = C * i * A * 10 (C = 0.72, A = 18.5 ha catchment)
+  const runoffM3Hr = Number((0.72 * clampedRain * 18.5 * 10).toFixed(1));
+
+  // Garland drain & silt trap #2 accumulation (%)
+  const garlandSiltPct = Math.round(
+    Math.min(
+      95,
+      (siltTrapFlushed ? 12 : 38) + clampedRain * (siltTrapFlushed ? 0.22 : 0.42)
+    )
+  );
+
+  // Check-dam outlet turbidity (NTU vs 25 NTU IBM statutory limit)
+  const checkDamTurbidityNtu = Math.round(
+    siltTrapFlushed
+      ? 11 + clampedRain * 0.14 + garlandSiltPct * 0.08
+      : 13 + clampedRain * 0.24 + garlandSiltPct * 0.18
+  );
+
+  // Base beneficiation return draw (1,600 m3/hr) + auxiliary pontoon dewatering pump (5,200 m3/hr)
+  const pumpOutflowM3Hr = 1600 + (dewateringPumpActive ? 5200 : 0);
+  const netInflowM3Hr = Number((runoffM3Hr - pumpOutflowM3Hr).toFixed(1));
+
+  // 20,000 m2 active slime pond basin evaluated over 4-hour peak storm surge window
+  const pondAreaM2 = 20000;
+  const siltFreeboardPenalty = siltTrapFlushed
+    ? 0
+    : Math.min(0.18, (garlandSiltPct / 100) * 0.22);
+  const stormLevelShiftM =
+    netInflowM3Hr >= 0
+      ? (netInflowM3Hr * 4) / pondAreaM2
+      : Math.max(-0.3, (netInflowM3Hr * 2) / pondAreaM2);
+
+  const freeboardMeters = Number(
+    Math.max(0.1, Math.min(2.75, 2.45 - stormLevelShiftM - siltFreeboardPenalty)).toFixed(2)
+  );
+
+  const timeToOverflowMins =
+    netInflowM3Hr > 0
+      ? Math.max(1, Math.round(((freeboardMeters * pondAreaM2) / netInflowM3Hr) * 60))
+      : null;
+
+  const baseRecycle = dewateringPumpActive ? 97 : 94;
+  const siltLoss = siltTrapFlushed
+    ? 0
+    : Math.max(0, Math.round((garlandSiltPct - 30) * 0.08));
+  const overflowLoss =
+    freeboardMeters < 1.5 ? Math.round((1.5 - freeboardMeters) * 8) : 0;
+  const processWaterRecycledPct = Math.min(
+    98,
+    Math.max(72, baseRecycle - siltLoss - overflowLoss)
+  );
+
+  let status: SlimeDamStatus = 'Compliant';
+  if (freeboardMeters < 1.5) {
+    status = 'Overflow Risk';
+  } else if (
+    freeboardMeters < 1.8 ||
+    checkDamTurbidityNtu > 25 ||
+    garlandSiltPct >= 65
+  ) {
+    status = 'Watch';
+  }
+
+  return {
+    rainfallMmHr: clampedRain,
+    dewateringPumpActive,
+    siltTrapFlushed,
+    runoffM3Hr,
+    netInflowM3Hr,
+    freeboardMeters,
+    garlandSiltPct,
+    checkDamTurbidityNtu,
+    processWaterRecycledPct,
+    timeToOverflowMins,
+    status,
+  };
+}
+
+export function calculateSlopeStability(
+  slopeAngleDeg: number,
+  areaHectares: number
+): SlopeStabilityMetrics {
+  const clampedSlope = Math.min(45, Math.max(15, Number(slopeAngleDeg) || 15));
+  const clampedArea = Math.min(20, Math.max(1, Number(areaHectares) || 1));
+
+  const angleRad = (clampedSlope * Math.PI) / 180;
+  const slopeSurfaceAreaM2 = Math.round((clampedArea * 10000) / Math.cos(angleRad));
+
+  // Infinite-Slope geotechnical model for Noamundi lateritic/hematitic overburden
+  const unitWeightKnM3 = 19.5;
+  const slipDepthM = 2.0;
+  const gammaZ = unitWeightKnM3 * slipDepthM; // 39.0 kPa
+  const soilCohesionKpa = 5.0;
+  const rootCohesionBonusKpa = 14.5; // Coir geotextile + vetiver root-matrix cohesion
+  const frictionAngleRad = (32 * Math.PI) / 180;
+  const tanPhi = Math.tan(frictionAngleRad);
+
+  const cosAngle = Math.cos(angleRad);
+  const sinAngle = Math.sin(angleRad);
+  const cosSq = cosAngle * cosAngle;
+  const shearStress = gammaZ * sinAngle * cosAngle;
+
+  const dryFos = Number(
+    ((soilCohesionKpa + gammaZ * cosSq * tanPhi) / shearStress).toFixed(2)
+  );
+
+  const monsoonEffectiveNormal = Math.max(0, cosSq - 0.35); // pore-water pressure ratio ru = 0.35
+  const monsoonUnreinforcedFos = Number(
+    (
+      (soilCohesionKpa + gammaZ * monsoonEffectiveNormal * tanPhi) /
+      shearStress
+    ).toFixed(2)
+  );
+
+  const bioReinforcedFos = Number(
+    (
+      (soilCohesionKpa +
+        rootCohesionBonusKpa +
+        gammaZ * monsoonEffectiveNormal * tanPhi) /
+      shearStress
+    ).toFixed(2)
+  );
+
+  return {
+    slopeAngleDeg: clampedSlope,
+    areaHectares: Number(clampedArea.toFixed(1)),
+    slopeSurfaceAreaM2,
+    dryFos,
+    monsoonUnreinforcedFos,
+    bioReinforcedFos,
+    monsoonBareCritical: monsoonUnreinforcedFos < 1.3,
+    bioReinforcedSafe: bioReinforcedFos >= 1.3,
+  };
+}
+
 export function calculateBioReclamation(
   slopeAngleDeg: number,
   areaHectares: number
@@ -135,8 +304,21 @@ export function formatShiftReportText(
   metrics: ShiftMetrics,
   tickets: DispatchedTicket[],
   appliedBioPlan: BioReclamationPrescription | null,
-  shiftDateIso: string
+  shiftDateIso: string,
+  slimeDam?: SlimeDamTelemetry
 ): string {
+  const freeboardStr = slimeDam ? slimeDam.freeboardMeters.toFixed(2) : '2.4';
+  const freeboardStatus = slimeDam
+    ? `${slimeDam.status}; >= 1.5 m statutory margin`
+    : 'Safe; >= 1.5 m statutory margin';
+  const turbidityVal = slimeDam ? Math.round(slimeDam.checkDamTurbidityNtu) : 18;
+  const turbidityStatus =
+    turbidityVal <= 25
+      ? 'Compliant; <= 25 NTU IBM limit'
+      : 'Exceeds 25 NTU IBM limit — flush silt trap';
+  const siltPct = slimeDam ? slimeDam.garlandSiltPct : 28;
+  const recycledPct = slimeDam ? slimeDam.processWaterRecycledPct : 94;
+
   const lines: string[] = [
     'AVANI - MEMC OPERATIONAL & ENVIRONMENTAL COMPLIANCE REPORT',
     'Tata Steel Limited | Noamundi Iron Ore Mine (West Singhbhum, Jharkhand)',
@@ -152,9 +334,10 @@ export function formatShiftReportText(
     `   - Dispatched Action Tickets  : ${metrics.ticketsDispatched} (${metrics.criticalResolved} Critical resolved)`,
     '',
     '2. ZERO-EFFLUENT & WATER COMPLIANCE',
-    '   - Slime Dam Freeboard        : 2.4 m (Safe; >= 1.5 m statutory margin)',
-    '   - Check-Dam Turbidity        : 18 NTU (Compliant; <= 25 NTU IBM limit)',
-    '   - Process Water Recycled     : 94% closed-loop recovery',
+    `   - Slime Dam Freeboard        : ${freeboardStr} m (${freeboardStatus})`,
+    `   - Check-Dam Turbidity        : ${turbidityVal} NTU (${turbidityStatus})`,
+    `   - Garland Drain Silt Load    : ${siltPct}% capacity`,
+    `   - Process Water Recycled     : ${recycledPct}% closed-loop recovery`,
     '',
     '3. DISPATCHED HAZARD & DUST CONTROL TICKETS',
   ];

@@ -51,7 +51,7 @@ export const HAZARD_SCENARIOS: HazardScenario[] = [
     shortLabel: 'Sector B Haul Road',
     sector: 'Sector B Primary Haulage',
     capturedAt: '08:14 IST · Shift A',
-    imageUrl: '/src/assets/images/noamundi_haul_road_dust_1796915169184.jpg',
+    imageUrl: '/src/assets/images/noamundi_haul_road_dust_wide_1797257719707.jpg',
     imageAlt:
       '100-ton dump truck moving along dry red lateritic haul road at Noamundi kicking up fugitive iron ore dust',
     severity: 'Critical',
@@ -74,7 +74,7 @@ export const HAZARD_SCENARIOS: HazardScenario[] = [
     shortLabel: 'Bench 4 South Edge',
     sector: 'Hill 2 · Excavation Bench 4',
     capturedAt: '08:38 IST · Shift A',
-    imageUrl: '/src/assets/images/noamundi_bench_safety_bund_1796915167579.jpg',
+    imageUrl: '/src/assets/images/noamundi_bench_safety_bund_wide_1797257719076.jpg',
     imageAlt:
       'Steep red iron ore terraced mining bench edge lacking an earthen safety berm along the outer haul edge',
     severity: 'Critical',
@@ -97,7 +97,7 @@ export const HAZARD_SCENARIOS: HazardScenario[] = [
     shortLabel: 'Crusher Plant Gate',
     sector: 'Primary Jaw Crusher & Conveyor Bay',
     capturedAt: '09:02 IST · Shift A',
-    imageUrl: '/src/assets/images/noamundi_crusher_ppe_check_1796915169343.jpg',
+    imageUrl: '/src/assets/images/noamundi_crusher_ppe_wide_1797257721668.jpg',
     imageAlt:
       'Mine worker standing near primary crusher iron ore conveyor belt without reflective high-visibility vest or safety helmet',
     severity: 'Moderate',
@@ -120,7 +120,7 @@ export const HAZARD_SCENARIOS: HazardScenario[] = [
     shortLabel: 'Garland Drain #3',
     sector: 'East Overburden Dump Toe',
     capturedAt: '09:27 IST · Shift A',
-    imageUrl: '/src/assets/images/noamundi_garland_drain_silt_1796915168814.jpg',
+    imageUrl: '/src/assets/images/noamundi_garland_drain_wide_1797257721444.jpg',
     imageAlt:
       'Stone-pitched garland drainage channel along overburden dump toe partially obstructed by red iron ore silt',
     severity: 'Moderate',

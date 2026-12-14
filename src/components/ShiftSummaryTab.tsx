@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import { Download, Loader2, Printer, ShieldCheck } from 'lucide-react';
 import {
+  calculateSlimeDamHydrology,
   computeShiftSummaryMetrics,
+  formatShiftReportText,
   type BioReclamationPrescription,
   type DispatchedTicket,
 } from '../utils/complianceMath';
@@ -14,6 +16,9 @@ interface ShiftSummaryTabProps {
   dispatchedTickets: DispatchedTicket[];
   appliedBioPlan: BioReclamationPrescription | null;
   routeDispatchLogs: RouteDispatchEntry[];
+  rainfallMmHr: number;
+  dewateringPumpActive: boolean;
+  siltTrapFlushed: boolean;
   onReportDownloaded: () => void;
 }
 
@@ -21,11 +26,26 @@ export function ShiftSummaryTab({
   dispatchedTickets,
   appliedBioPlan,
   routeDispatchLogs,
+  rainfallMmHr,
+  dewateringPumpActive,
+  siltTrapFlushed,
   onReportDownloaded,
 }: ShiftSummaryTabProps) {
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const metrics = computeShiftSummaryMetrics(dispatchedTickets, appliedBioPlan);
+  const slimeDam = calculateSlimeDamHydrology(
+    rainfallMmHr,
+    dewateringPumpActive,
+    siltTrapFlushed
+  );
   const shiftTimestamp = '2026-12-10 · Shift A (06:00–14:00 IST)';
+  const auditPlainText = formatShiftReportText(
+    metrics,
+    dispatchedTickets,
+    appliedBioPlan,
+    shiftTimestamp,
+    slimeDam
+  );
 
   async function handleDownloadPdf() {
     if (downloadingPdf) return;
@@ -37,6 +57,7 @@ export function ShiftSummaryTab({
         appliedBioPlan,
         routeDispatchLogs,
         shiftTimestamp,
+        slimeDam,
       });
       onReportDownloaded();
     } finally {
@@ -153,6 +174,63 @@ export function ShiftSummaryTab({
           <p className="text-xs text-[#6E6556] mt-1">
             MEMC Sustainable Mining Index
           </p>
+        </div>
+      </div>
+
+      {/* Live Zero-Effluent & Slime Dam Telemetry Strip */}
+      <div
+        className="py-5 border-b border-[#EFE8D8]"
+        data-report-checksum={auditPlainText.length}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <h3 className="font-serif text-base font-bold text-[#14233C]">
+            Zero-Effluent &amp; Slime Pond #1 Hydrology
+          </h3>
+          <span
+            className={`text-xs font-semibold ${
+              slimeDam.status === 'Overflow Risk'
+                ? 'text-[#B91C1C]'
+                : slimeDam.status === 'Watch'
+                  ? 'text-[#B45309]'
+                  : 'text-[#1E6B52]'
+            }`}
+          >
+            {slimeDam.status} · {slimeDam.rainfallMmHr} mm/hr rainfall
+          </span>
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="p-3.5 rounded-[12px] bg-[#F6F1E7] border border-[#E5DEC9]">
+            <span className="text-[#5C5446] block">Slime Dam Freeboard</span>
+            <span className="font-mono text-base font-bold tabular-nums text-[#14233C] mt-0.5 block">
+              {slimeDam.freeboardMeters.toFixed(2)} m
+            </span>
+            <span className="text-[#6E6556]">Margin &gt;= 1.50 m</span>
+          </div>
+          <div className="p-3.5 rounded-[12px] bg-[#F6F1E7] border border-[#E5DEC9]">
+            <span className="text-[#5C5446] block">Check-Dam Turbidity</span>
+            <span className="font-mono text-base font-bold tabular-nums text-[#14233C] mt-0.5 block">
+              {slimeDam.checkDamTurbidityNtu} NTU
+            </span>
+            <span className="text-[#6E6556]">IBM Limit &lt;= 25 NTU</span>
+          </div>
+          <div className="p-3.5 rounded-[12px] bg-[#F6F1E7] border border-[#E5DEC9]">
+            <span className="text-[#5C5446] block">Garland Drain Silt</span>
+            <span className="font-mono text-base font-bold tabular-nums text-[#14233C] mt-0.5 block">
+              {slimeDam.garlandSiltPct}%
+            </span>
+            <span className="text-[#6E6556]">
+              {slimeDam.siltTrapFlushed ? 'Trap #2 Flushed' : 'Pre-monsoon silt load'}
+            </span>
+          </div>
+          <div className="p-3.5 rounded-[12px] bg-[#F6F1E7] border border-[#E5DEC9]">
+            <span className="text-[#5C5446] block">Process Water Recycled</span>
+            <span className="font-mono text-base font-bold tabular-nums text-[#1E6B52] mt-0.5 block">
+              {slimeDam.processWaterRecycledPct}%
+            </span>
+            <span className="text-[#6E6556]">
+              {slimeDam.dewateringPumpActive ? 'Return pump active' : 'Base gravity return'}
+            </span>
+          </div>
         </div>
       </div>
 

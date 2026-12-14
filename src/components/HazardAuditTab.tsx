@@ -13,6 +13,208 @@ import type { HazardScenario } from '../data/noamundiData';
 import type { DispatchedTicket, HazardSeverity } from '../utils/complianceMath';
 import type { WorkspaceMode } from './TopHeader';
 
+const CANVAS_SIZE = 160;
+
+async function analyzeSitePhotoOnCanvas(
+  dataUrl: string,
+  fileName: string,
+  modeTag: 'Offline Canvas Vision' | 'On-Device Fallback'
+): Promise<HazardScenario> {
+  const img = new Image();
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => reject(new Error('Unable to decode site photograph on canvas.'));
+    img.src = dataUrl;
+  });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = CANVAS_SIZE;
+  canvas.height = CANVAS_SIZE;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('HTML5 2D canvas context unavailable.');
+  }
+
+  ctx.drawImage(img, 0, 0, CANVAS_SIZE, CANVAS_SIZE);
+  const { data } = ctx.getImageData(0, 0, CANVAS_SIZE, CANVAS_SIZE);
+  const totalPixels = CANVAS_SIZE * CANVAS_SIZE;
+  const luma = new Float32Array(totalPixels);
+
+  let warmDustPixels = 0;
+  let highVisPixels = 0;
+
+  for (let i = 0; i < totalPixels; i += 1) {
+    const offset = i * 4;
+    const r = data[offset];
+    const g = data[offset + 1];
+    const b = data[offset + 2];
+
+    luma[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+
+    // Warm lateritic iron-ore dust-haze spectrum (red-ochre / warm suspended haze)
+    const isLateriticDust =
+      (r > 130 && r > g * 1.12 && r > b * 1.25) ||
+      (r > 155 && g > 118 && b > 88 && r >= g && g >= b && r - b > 20);
+    if (isLateriticDust) {
+      warmDustPixels += 1;
+    }
+
+    // High-visibility fluorescent safety vest / helmet colors (lime-yellow & safety orange)
+    const isFluorescentLime = g > 165 && r > 140 && b < 115 && g >= r * 0.85;
+    const isSafetyOrange = r > 195 && g > 80 && g < 175 && b < 85;
+    if (isFluorescentLime || isSafetyOrange) {
+      highVisPixels += 1;
+    }
+  }
+
+  // Compute vertical & horizontal step contrast across the 160x160 grid
+  let edgeGradientSum = 0;
+  let strongVerticalEdges = 0;
+  let sampleCount = 0;
+
+  for (let y = 0; y < CANVAS_SIZE - 1; y += 1) {
+    for (let x = 0; x < CANVAS_SIZE - 1; x += 1) {
+      const idx = y * CANVAS_SIZE + x;
+      const dx = Math.abs(luma[idx] - luma[idx + 1]);
+      const dy = Math.abs(luma[idx] - luma[idx + CANVAS_SIZE]);
+      edgeGradientSum += dx + dy;
+      if (dx > 28 && dx > dy * 1.15) {
+        strongVerticalEdges += 1;
+      }
+      sampleCount += 1;
+    }
+  }
+
+  const dustHazeRatio = warmDustPixels / totalPixels;
+  const highVisRatio = highVisPixels / totalPixels;
+  const verticalEdgeRatio = strongVerticalEdges / Math.max(1, sampleCount);
+  const meanEdgeContrast = edgeGradientSum / Math.max(1, sampleCount);
+
+  const timeLabel = `${new Date().toLocaleTimeString('en-IN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })} IST · ${modeTag}`;
+
+  const metricsLine = `Canvas 160×160 scan: ${(dustHazeRatio * 100).toFixed(
+    1
+  )}% warm dust-haze, ${(highVisRatio * 100).toFixed(
+    2
+  )}% high-vis PPE signature, ${(verticalEdgeRatio * 100).toFixed(
+    1
+  )}% vertical edge contrast.`;
+
+  if (dustHazeRatio >= 0.24) {
+    const severity: HazardSeverity = dustHazeRatio >= 0.42 ? 'Critical' : 'Moderate';
+    return {
+      id: `offline-upload-${Date.now()}`,
+      title: `Uploaded Capture — Fugitive Lateritic Dust Haze`,
+      shortLabel: fileName.slice(0, 22),
+      sector: 'Sector B Primary Haulage (On-Device Scan)',
+      capturedAt: timeLabel,
+      imageUrl: dataUrl,
+      imageAlt: `Uploaded mine site inspection photo: ${fileName}`,
+      severity,
+      dgmsReference: 'MMR 1961 Reg. 123 & IBM Dust Threshold (PM10 <= 100 µg/m³)',
+      detectedIssues: [
+        metricsLine,
+        `Elevated warm iron-oxide dust haze (${(dustHazeRatio * 100).toFixed(
+          1
+        )}% frame coverage) degrading haul-corridor visibility (contrast index ${meanEdgeContrast.toFixed(
+          1
+        )}).`,
+        'Targeted misting recommended to maintain >= 25 m dumper sightline and surface crust moisture.',
+      ],
+      recommendedAction:
+        'Dispatch Water Sprinkler #04 to Sector B haul corridor for targeted misting — saves ~1,500 L vs blind spraying.',
+      ticketLabel: 'Dispatch Sprinkler #04 · Uploaded Dust Zone',
+      waterSavedLiters: 1500,
+      finesRecoveredTonnes: 0,
+      coordinates: { lat: 22.1548, lng: 85.5132 },
+    };
+  }
+
+  if (verticalEdgeRatio >= 0.08 && highVisRatio < 0.015) {
+    return {
+      id: `offline-upload-${Date.now()}`,
+      title: 'Uploaded Capture — Bench Edge / Berm Drop Check',
+      shortLabel: fileName.slice(0, 22),
+      sector: 'Hill 2 · Excavation Bench 4 (On-Device Scan)',
+      capturedAt: timeLabel,
+      imageUrl: dataUrl,
+      imageAlt: `Uploaded mine site inspection photo: ${fileName}`,
+      severity: 'Critical',
+      dgmsReference: 'DGMS Circular (Tech) 02/2018 & MMR 1961 Reg. 106',
+      detectedIssues: [
+        metricsLine,
+        `High-contrast vertical drop/edge profile (${(
+          verticalEdgeRatio * 100
+        ).toFixed(1)}%) with low reflective PPE signature (${(
+          highVisRatio * 100
+        ).toFixed(2)}%).`,
+        'Verify mandatory >= 1.2 m compacted earthen safety berm along exposed bench crest.',
+      ],
+      recommendedAction:
+        'Suspend outer-lane haulage pending 1.3 m safety berm verification by Bench 4 Shift Supervisor.',
+      ticketLabel: 'Verify Bench Berm & Barricade Edge',
+      waterSavedLiters: 0,
+      finesRecoveredTonnes: 0,
+      coordinates: { lat: 22.1512, lng: 85.5176 },
+    };
+  }
+
+  if (highVisRatio < 0.012) {
+    return {
+      id: `offline-upload-${Date.now()}`,
+      title: 'Uploaded Capture — PPE Visibility & Perimeter Check',
+      shortLabel: fileName.slice(0, 22),
+      sector: 'Primary Crusher & Transfer Bay (On-Device Scan)',
+      capturedAt: timeLabel,
+      imageUrl: dataUrl,
+      imageAlt: `Uploaded mine site inspection photo: ${fileName}`,
+      severity: 'Moderate',
+      dgmsReference: 'DGMS Circular 36/1972 & Mines Rules 1955 (Mandatory PPE Zone)',
+      detectedIssues: [
+        metricsLine,
+        `Low fluorescent safety-vest / high-vis color ratio (${(
+          highVisRatio * 100
+        ).toFixed(2)}% vs 1.20% minimum field visibility threshold).`,
+        'Confirm EN-397 chin-strap helmet and Class-2 reflective vest adherence inside active zone.',
+      ],
+      recommendedAction:
+        'Log Crusher Gate PPE verification briefing and confirm reflective gear issue before transfer resumption.',
+      ticketLabel: 'Enforce PPE Verification & Briefing',
+      waterSavedLiters: 0,
+      finesRecoveredTonnes: 0,
+      coordinates: { lat: 22.1608, lng: 85.5082 },
+    };
+  }
+
+  return {
+    id: `offline-upload-${Date.now()}`,
+    title: 'Uploaded Capture — Field Perimeter & PPE Nominal',
+    shortLabel: fileName.slice(0, 22),
+    sector: 'Hill 1 · Excavation Bench 3 (On-Device Scan)',
+    capturedAt: timeLabel,
+    imageUrl: dataUrl,
+    imageAlt: `Uploaded mine site inspection photo: ${fileName}`,
+    severity: 'Compliant',
+    dgmsReference: 'DGMS MMR 1961 & IBM MEMC Routine Field Audit',
+    detectedIssues: [
+      metricsLine,
+      `Active high-visibility PPE presence verified (${(highVisRatio * 100).toFixed(
+        2
+      )}%) with low dust-haze saturation.`,
+    ],
+    recommendedAction:
+      'Log compliant visual field audit to Shift A ledger and continue scheduled misting intervals.',
+    ticketLabel: 'Log Compliant Field Audit',
+    waterSavedLiters: 400,
+    finesRecoveredTonnes: 0,
+    coordinates: { lat: 22.1592, lng: 85.5168 },
+  };
+}
+
 interface HazardAuditTabProps {
   mode: WorkspaceMode;
   onModeChange: (mode: WorkspaceMode) => void;
@@ -52,7 +254,7 @@ function SeverityIndicator({ severity }: { severity: HazardSeverity }) {
 
 export function HazardAuditTab({
   mode,
-  onModeChange,
+  onModeChange: _onModeChange,
   scenarios,
   selectedScenarioId,
   onSelectScenario,
@@ -65,11 +267,9 @@ export function HazardAuditTab({
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const [analyzing, setAnalyzing] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [pendingOfflineFile, setPendingOfflineFile] = useState<{
-    dataUrl: string;
-    mimeType: string;
-    fileName: string;
-  } | null>(null);
+  const [offlineFallbackNote, setOfflineFallbackNote] = useState<string | null>(
+    null
+  );
 
   const allScenarios = customScenario ? [customScenario, ...scenarios] : scenarios;
   const activeIndex = Math.max(
@@ -86,6 +286,29 @@ export function HazardAuditTab({
     (t) => t.scenarioId === activeScenario.id
   );
 
+  async function runOfflineCanvasInspection(
+    dataUrl: string,
+    fileName: string,
+    modeTag: 'Offline Canvas Vision' | 'On-Device Fallback',
+    noticeText?: string
+  ) {
+    setAnalyzing(true);
+    setUploadError(null);
+    try {
+      const analyzed = await analyzeSitePhotoOnCanvas(dataUrl, fileName, modeTag);
+      setOfflineFallbackNote(noticeText ?? null);
+      onCustomScenarioAnalyzed(analyzed);
+    } catch (err: unknown) {
+      setUploadError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to inspect uploaded site photo.'
+      );
+    } finally {
+      setAnalyzing(false);
+    }
+  }
+
   async function runLiveVisionInspection(
     dataUrl: string,
     mimeType: string,
@@ -93,6 +316,7 @@ export function HazardAuditTab({
   ) {
     setAnalyzing(true);
     setUploadError(null);
+    setOfflineFallbackNote(null);
 
     try {
       const response = await fetch('/api/analyze-hazard', {
@@ -150,14 +374,17 @@ export function HazardAuditTab({
         coordinates: { lat: 22.155, lng: 85.515 },
       };
 
-      setPendingOfflineFile(null);
       onCustomScenarioAnalyzed(analyzed);
     } catch (err: unknown) {
-      setUploadError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to complete Gemini Vision analysis.'
+      const reason =
+        err instanceof Error ? err.message : 'Live Vision endpoint unavailable.';
+      await runOfflineCanvasInspection(
+        dataUrl,
+        fileName,
+        'On-Device Fallback',
+        `Live Gemini Vision unavailable (${reason}). Completed diagnostic locally via 160×160 on-device canvas vision.`
       );
+      return;
     } finally {
       setAnalyzing(false);
     }
@@ -167,6 +394,7 @@ export function HazardAuditTab({
     const file = event.target.files?.[0];
     if (!file) return;
     setUploadError(null);
+    setOfflineFallbackNote(null);
 
     const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
     if (!allowed.includes(file.type.toLowerCase())) {
@@ -186,11 +414,12 @@ export function HazardAuditTab({
       if (mode === 'live') {
         void runLiveVisionInspection(dataUrl, file.type, file.name);
       } else {
-        setPendingOfflineFile({
+        void runOfflineCanvasInspection(
           dataUrl,
-          mimeType: file.type,
-          fileName: file.name,
-        });
+          file.name,
+          'Offline Canvas Vision',
+          `Inspected ${file.name} on-device (160×160 canvas dust-haze, high-vis PPE & edge contrast scan).`
+        );
       }
     };
     reader.readAsDataURL(file);
@@ -321,40 +550,17 @@ export function HazardAuditTab({
         </div>
       </div>
 
-      {/* Pending Offline Upload Notice / Error */}
-      {pendingOfflineFile && mode === 'offline' ? (
-        <div className="p-4 rounded-[14px] bg-[#FFFBEB] border border-[#FDE68A] text-xs text-[#78350F] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div>
-            <p className="font-bold">
-              Site photograph staged: {pendingOfflineFile.fileName}
-            </p>
-            <p className="text-[#92400E] mt-0.5">
-              Offline Field Simulation is currently active. Switch to Live Gemini Vision AI to inspect this capture.
-            </p>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                onModeChange('live');
-                void runLiveVisionInspection(
-                  pendingOfflineFile.dataUrl,
-                  pendingOfflineFile.mimeType,
-                  pendingOfflineFile.fileName
-                );
-              }}
-              className="px-3.5 py-2 min-h-[38px] bg-[#B84A27] text-white font-semibold rounded-[8px] hover:bg-[#9C3D1E] transition-colors whitespace-nowrap cursor-pointer"
-            >
-              Switch to Live AI &amp; Inspect
-            </button>
-            <button
-              type="button"
-              onClick={() => setPendingOfflineFile(null)}
-              className="px-3 py-2 min-h-[38px] text-[#78350F] hover:bg-[#FEF3C7] rounded-[8px] font-medium whitespace-nowrap cursor-pointer"
-            >
-              Dismiss
-            </button>
-          </div>
+      {/* On-Device Canvas Inspection Notice */}
+      {offlineFallbackNote ? (
+        <div className="p-3.5 rounded-[14px] bg-[#F6F1E7] border border-[#E5DEC9] text-xs text-[#14233C] flex items-center justify-between gap-3">
+          <span>{offlineFallbackNote}</span>
+          <button
+            type="button"
+            onClick={() => setOfflineFallbackNote(null)}
+            className="px-2.5 py-1 text-[#5C5446] hover:text-[#14233C] font-semibold whitespace-nowrap cursor-pointer"
+          >
+            Dismiss
+          </button>
         </div>
       ) : null}
 
@@ -410,9 +616,9 @@ export function HazardAuditTab({
                       : 'bg-[#FFFDF9] border-[#E5DEC9] hover:bg-[#FAF7F0]'
                   }`}
                 >
-                  <div className="w-24 h-[72px] rounded-[9px] overflow-hidden bg-[#EFE8D8] shrink-0 border border-[#E5DEC9]">
+                  <div className="w-28 sm:w-32 aspect-[16/9] rounded-[9px] overflow-hidden bg-[#14233C] shrink-0 border border-[#E5DEC9]">
                     {brokenImages[scenario.id] ? (
-                      <div className="w-full h-full flex flex-col items-center justify-center text-[#6E6556] p-2 text-center">
+                      <div className="w-full h-full flex flex-col items-center justify-center text-[#D6CFC2] p-2 text-center">
                         <Camera className="w-4 h-4 mb-1" aria-hidden="true" />
                         <span className="text-[10px] leading-tight">Field Photo</span>
                       </div>
@@ -427,7 +633,7 @@ export function HazardAuditTab({
                             [scenario.id]: true,
                           }))
                         }
-                        className="w-full h-full object-cover"
+                        className="w-full h-full object-contain"
                       />
                     )}
                   </div>
@@ -473,7 +679,7 @@ export function HazardAuditTab({
             </div>
           ) : (
             <>
-              <div className="relative bg-[#14233C] h-[170px] sm:h-[182px] w-full overflow-hidden">
+              <div className="relative bg-[#14233C] w-full aspect-[16/9] overflow-hidden">
                 {brokenImages[activeScenario.id] ? (
                   <div className="w-full h-full flex flex-col items-center justify-center text-[#D6CFC2] bg-[#14233C] p-6">
                     <Camera className="w-8 h-8 mb-2" aria-hidden="true" />
@@ -492,20 +698,21 @@ export function HazardAuditTab({
                         [activeScenario.id]: true,
                       }))
                     }
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-contain"
                   />
                 )}
-                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0D1729]/90 via-[#0D1729]/45 to-transparent px-5 py-3 flex flex-wrap items-end justify-between gap-3">
-                  <div>
-                    <p className="text-xs text-[#E8C58E] font-medium">
-                      {activeScenario.sector} · {activeScenario.capturedAt}
-                    </p>
-                    <h3 className="font-serif text-lg sm:text-xl font-bold text-[#FFFDF9] mt-0.5">
-                      {activeScenario.title}
-                    </h3>
-                  </div>
-                  <SeverityIndicator severity={activeScenario.severity} />
+              </div>
+
+              <div className="px-4 sm:px-5 py-3.5 bg-[#FFFDF9] border-b border-[#EFE8D8] flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs text-[#9C4221] font-medium">
+                    {activeScenario.sector} · {activeScenario.capturedAt}
+                  </p>
+                  <h3 className="font-serif text-lg sm:text-xl font-bold text-[#14233C] mt-0.5">
+                    {activeScenario.title}
+                  </h3>
                 </div>
+                <SeverityIndicator severity={activeScenario.severity} />
               </div>
 
               <div className="p-4 sm:p-5 space-y-3">
