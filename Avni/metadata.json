@@ -1,0 +1,6 @@
+{
+  "name": "NoamundiGuard",
+  "description": "MEMC operational safety, dust-control, and environmental compliance portal for Tata Steel's Noamundi Iron Ore Mine (West Singhbhum, Jharkhand).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
