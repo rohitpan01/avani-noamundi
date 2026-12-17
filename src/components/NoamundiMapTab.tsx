@@ -1,19 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  APIProvider,
-  APILoadingStatus,
-  AdvancedMarker,
-  Map as GoogleMap,
-  useApiLoadingStatus,
-  useMap,
-  useMapsLibrary,
-} from '@vis.gl/react-google-maps';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Compass,
   Droplets,
   Gauge,
+  Globe,
+  Layers,
+  LocateFixed,
+  Minus,
   Mountain,
   Navigation,
+  Plus,
   Route as RouteIcon,
   Trees,
   Truck,
@@ -46,8 +42,6 @@ interface NoamundiMapTabProps {
   }) => void;
 }
 
-const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined;
-
 const CATEGORY_FILTERS: Array<{ id: 'all' | MineZoneCategory; label: string }> = [
   { id: 'all', label: 'All Mine Zones' },
   { id: 'excavation', label: 'Excavation Benches' },
@@ -56,9 +50,11 @@ const CATEGORY_FILTERS: Array<{ id: 'all' | MineZoneCategory; label: string }> =
   { id: 'reclamation', label: 'Bio-Reclaimed OB' },
 ];
 
-type ComputeRoutesPromise = ReturnType<
-  typeof google.maps.routes.Route.computeRoutes
->;
+const TILE_SIZE = 256;
+const MIN_ZOOM = 12;
+const MAX_NATIVE_ZOOM = 18;
+const MAX_ZOOM = 20;
+const DEFAULT_ZOOM = 14;
 
 const SVG_WIDTH = 800;
 const SVG_HEIGHT = 490;
@@ -76,6 +72,36 @@ function projectLatLngToSvg(pos: { lat: number; lng: number }): {
   return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) };
 }
 
+function latLngToWorldPx(
+  lat: number,
+  lng: number,
+  zoom: number
+): { x: number; y: number } {
+  const scale = TILE_SIZE * Math.pow(2, zoom);
+  const x = ((lng + 180) / 360) * scale;
+  const sinLat = Math.sin((lat * Math.PI) / 180);
+  const clampedSin = Math.max(-0.9999, Math.min(0.9999, sinLat));
+  const y =
+    (0.5 - Math.log((1 + clampedSin) / (1 - clampedSin)) / (4 * Math.PI)) *
+    scale;
+  return { x, y };
+}
+
+function worldPxToLatLng(
+  worldX: number,
+  worldY: number,
+  zoom: number
+): { lat: number; lng: number } {
+  const scale = TILE_SIZE * Math.pow(2, zoom);
+  const lng = (worldX / scale) * 360 - 180;
+  const n = Math.PI - (2 * Math.PI * worldY) / scale;
+  const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+  return {
+    lat: Math.max(22.05, Math.min(22.26, lat)),
+    lng: Math.max(85.4, Math.min(85.62, lng)),
+  };
+}
+
 function haversineMeters(
   a: { lat: number; lng: number },
   b: { lat: number; lng: number }
@@ -90,251 +116,6 @@ function haversineMeters(
     sinLat * sinLat +
     Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinLng * sinLng;
   return Math.round(2 * R * Math.asin(Math.sqrt(h)));
-}
-
-function formatDurationMinutes(seconds: number): string {
-  const mins = Math.max(1, Math.round(seconds / 60));
-  return `${mins} min`;
-}
-
-interface MineRouteOverlayProps {
-  originLat: number | null;
-  originLng: number | null;
-  destLat: number | null;
-  destLng: number | null;
-  dispatchNonce: number;
-  onResult: (info: RouteResultInfo | null, error: string | null) => void;
-  onLoadingChange: (loading: boolean) => void;
-}
-
-function MineRouteOverlay({
-  originLat,
-  originLng,
-  destLat,
-  destLng,
-  dispatchNonce,
-  onResult,
-  onLoadingChange,
-}: MineRouteOverlayProps) {
-  const map = useMap();
-  const routesLib = useMapsLibrary('routes');
-  const mapsLib = useMapsLibrary('maps');
-  const coreLib = useMapsLibrary('core');
-
-  const polylinesRef = useRef<google.maps.Polyline[]>([]);
-  const lastFetchedKeyRef = useRef<string | null>(null);
-  const inFlightRef = useRef<{
-    key: string;
-    promise: ComputeRoutesPromise;
-  } | null>(null);
-  const onResultRef = useRef(onResult);
-  const onLoadingRef = useRef(onLoadingChange);
-
-  useEffect(() => {
-    onResultRef.current = onResult;
-    onLoadingRef.current = onLoadingChange;
-  });
-
-  useEffect(() => {
-    if (
-      dispatchNonce === 0 ||
-      originLat == null ||
-      originLng == null ||
-      destLat == null ||
-      destLng == null
-    ) {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-      lastFetchedKeyRef.current = null;
-      inFlightRef.current = null;
-      return;
-    }
-
-    if (!routesLib || !mapsLib || !coreLib || !map) {
-      return;
-    }
-
-    const requestKey = `${originLat},${originLng}->${destLat},${destLng}#${dispatchNonce}`;
-    if (lastFetchedKeyRef.current === requestKey) {
-      polylinesRef.current.forEach((p) => {
-        if (p.getMap() !== map) p.setMap(map);
-      });
-      return;
-    }
-
-    let cancelled = false;
-    const reusesInFlight = inFlightRef.current?.key === requestKey;
-    let activePromise: ComputeRoutesPromise;
-
-    if (reusesInFlight && inFlightRef.current) {
-      activePromise = inFlightRef.current.promise;
-    } else {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-      lastFetchedKeyRef.current = null;
-
-      const request: google.maps.routes.ComputeRoutesRequest = {
-        origin: { lat: originLat, lng: originLng },
-        destination: { lat: destLat, lng: destLng },
-        travelMode: 'DRIVING',
-        fields: ['path', 'distanceMeters', 'durationMillis', 'viewport'],
-      };
-
-      activePromise = routesLib.Route.computeRoutes(request);
-      inFlightRef.current = { key: requestKey, promise: activePromise };
-    }
-
-    onLoadingRef.current(true);
-
-    activePromise
-      .then(({ routes }) => {
-        if (cancelled) return;
-        if (inFlightRef.current?.key === requestKey) {
-          inFlightRef.current = null;
-        }
-        lastFetchedKeyRef.current = requestKey;
-        onLoadingRef.current(false);
-
-        if (routes && routes.length > 0) {
-          const primaryRoute = routes[0];
-          const newPolylines = primaryRoute.createPolylines();
-          newPolylines.forEach((polyline: google.maps.Polyline) => {
-            polyline.setOptions({
-              strokeColor: '#E8C58E',
-              strokeOpacity: 0.98,
-              strokeWeight: 5,
-            });
-            polyline.setMap(map);
-          });
-          polylinesRef.current = newPolylines;
-
-          if (primaryRoute.viewport) {
-            map.fitBounds(primaryRoute.viewport);
-          }
-
-          const distM =
-            primaryRoute.distanceMeters ??
-            haversineMeters(
-              { lat: originLat, lng: originLng },
-              { lat: destLat, lng: destLng }
-            );
-          const durSec = Math.round((primaryRoute.durationMillis ?? 120000) / 1000);
-          onResultRef.current(
-            {
-              distanceLabel: `${(distM / 1000).toFixed(2)} km`,
-              durationLabel: formatDurationMinutes(durSec),
-              modeNote: 'Computed via Google Maps Routes API',
-            },
-            null
-          );
-          return;
-        }
-
-        const line = new mapsLib.Polyline({
-          path: [
-            { lat: originLat, lng: originLng },
-            { lat: destLat, lng: destLng },
-          ],
-          strokeColor: '#E8C58E',
-          strokeOpacity: 0.95,
-          strokeWeight: 4,
-          geodesic: true,
-        });
-        line.setMap(map);
-        polylinesRef.current = [line];
-
-        const bounds = new coreLib.LatLngBounds();
-        bounds.extend({ lat: originLat, lng: originLng });
-        bounds.extend({ lat: destLat, lng: destLng });
-        map.fitBounds(bounds);
-
-        const distM = haversineMeters(
-          { lat: originLat, lng: originLng },
-          { lat: destLat, lng: destLng }
-        );
-        const estMinutes = Math.max(2, Math.round((distM / 1000 / 18) * 60));
-        onResultRef.current(
-          {
-            distanceLabel: `${(distM / 1000).toFixed(2)} km`,
-            durationLabel: `${estMinutes} min`,
-            modeNote: 'Internal mine haul corridor (off-road bench link)',
-          },
-          null
-        );
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        if (inFlightRef.current?.key === requestKey) {
-          inFlightRef.current = null;
-        }
-        lastFetchedKeyRef.current = requestKey;
-        onLoadingRef.current(false);
-
-        const errMsg = err instanceof Error ? err.message : String(err);
-        if (
-          errMsg.includes('RESOURCE_EXHAUSTED') ||
-          errMsg.includes('OVER_QUERY_LIMIT') ||
-          errMsg.includes('429')
-        ) {
-          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-        }
-
-        const distM = haversineMeters(
-          { lat: originLat, lng: originLng },
-          { lat: destLat, lng: destLng }
-        );
-        if (mapsLib && coreLib) {
-          const line = new mapsLib.Polyline({
-            path: [
-              { lat: originLat, lng: originLng },
-              { lat: destLat, lng: destLng },
-            ],
-            strokeColor: '#E8C58E',
-            strokeOpacity: 0.95,
-            strokeWeight: 4,
-            geodesic: true,
-          });
-          line.setMap(map);
-          polylinesRef.current = [line];
-          const bounds = new coreLib.LatLngBounds();
-          bounds.extend({ lat: originLat, lng: originLng });
-          bounds.extend({ lat: destLat, lng: destLng });
-          map.fitBounds(bounds);
-        }
-        const estMinutes = Math.max(2, Math.round((distM / 1000 / 18) * 60));
-        onResultRef.current(
-          {
-            distanceLabel: `${(distM / 1000).toFixed(2)} km`,
-            durationLabel: `${estMinutes} min`,
-            modeNote: 'Internal haul corridor fallback (Routes API off-road)',
-          },
-          null
-        );
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    routesLib,
-    mapsLib,
-    coreLib,
-    map,
-    originLat,
-    originLng,
-    destLat,
-    destLng,
-    dispatchNonce,
-  ]);
-
-  useEffect(() => {
-    return () => {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-    };
-  }, []);
-
-  return null;
 }
 
 function PinBadge({
@@ -373,17 +154,413 @@ function PinBadge({
   );
 }
 
-function MapFailureListener({ onFailure }: { onFailure: () => void }) {
-  const status = useApiLoadingStatus();
+interface EsriSatelliteMapProps {
+  visiblePins: MineZonePin[];
+  selectedPinId: string;
+  onSelectPin: (pinId: string) => void;
+  activeRouteOrigin: MineZonePin | null;
+  activeRouteDest: MineZonePin | null;
+  onTileFailure: () => void;
+  onSwitchToTopo: () => void;
+}
+
+function EsriSatelliteMap({
+  visiblePins,
+  selectedPinId,
+  onSelectPin,
+  activeRouteOrigin,
+  activeRouteDest,
+  onTileFailure,
+  onSwitchToTopo,
+}: EsriSatelliteMapProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [viewport, setViewport] = useState({ width: 820, height: 490 });
+  const [center, setCenter] = useState(NOAMUNDI_MINE_CENTER);
+  const [zoom, setZoom] = useState(DEFAULT_ZOOM);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startWorldX: number;
+    startWorldY: number;
+  } | null>(null);
+
+  const tileStatsRef = useRef<{
+    loaded: Set<string>;
+    failed: Set<string>;
+    triggeredFallback: boolean;
+  }>({
+    loaded: new Set(),
+    failed: new Set(),
+    triggeredFallback: false,
+  });
+
   useEffect(() => {
-    if (
-      status === APILoadingStatus.FAILED ||
-      status === APILoadingStatus.AUTH_FAILURE
-    ) {
-      onFailure();
+    const el = containerRef.current;
+    if (!el) return;
+
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setViewport({ width: rect.width, height: rect.height });
+      }
+    };
+    updateSize();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(updateSize);
+      observer.observe(el);
+      return () => observer.disconnect();
     }
-  }, [status, onFailure]);
-  return null;
+    window.addEventListener('resize', updateSize);
+    return () => window.removeEventListener('resize', updateSize);
+  }, []);
+
+  const handleWheelZoom = useCallback(
+    (e: WheelEvent) => {
+      e.preventDefault();
+      const el = containerRef.current;
+      if (!el) return;
+      const delta = e.deltaY < 0 ? 1 : -1;
+      const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom + delta));
+      if (nextZoom === zoom) return;
+
+      const rect = el.getBoundingClientRect();
+      const cursorOffsetX = e.clientX - rect.left - rect.width / 2;
+      const cursorOffsetY = e.clientY - rect.top - rect.height / 2;
+      const currentCenterWorld = latLngToWorldPx(center.lat, center.lng, zoom);
+      const cursorLatLng = worldPxToLatLng(
+        currentCenterWorld.x + cursorOffsetX,
+        currentCenterWorld.y + cursorOffsetY,
+        zoom
+      );
+      const cursorNewWorld = latLngToWorldPx(
+        cursorLatLng.lat,
+        cursorLatLng.lng,
+        nextZoom
+      );
+      const nextCenter = worldPxToLatLng(
+        cursorNewWorld.x - cursorOffsetX,
+        cursorNewWorld.y - cursorOffsetY,
+        nextZoom
+      );
+
+      setZoom(nextZoom);
+      setCenter(nextCenter);
+    },
+    [center.lat, center.lng, zoom]
+  );
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    el.addEventListener('wheel', handleWheelZoom, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheelZoom);
+  }, [handleWheelZoom]);
+
+  const nativeZoom = Math.min(zoom, MAX_NATIVE_ZOOM);
+  const overzoomScale = Math.pow(2, zoom - nativeZoom);
+
+  const centerWorld = latLngToWorldPx(center.lat, center.lng, zoom);
+  const topLeftWorldX = centerWorld.x - viewport.width / 2;
+  const topLeftWorldY = centerWorld.y - viewport.height / 2;
+
+  const nativeCenterWorld = latLngToWorldPx(center.lat, center.lng, nativeZoom);
+  const nativeTopLeftX =
+    nativeCenterWorld.x - viewport.width / (2 * overzoomScale);
+  const nativeTopLeftY =
+    nativeCenterWorld.y - viewport.height / (2 * overzoomScale);
+
+  const tiles = useMemo(() => {
+    const numTiles = Math.pow(2, nativeZoom);
+    const minTileX = Math.floor(nativeTopLeftX / TILE_SIZE);
+    const maxTileX = Math.floor(
+      (nativeTopLeftX + viewport.width / overzoomScale) / TILE_SIZE
+    );
+    const minTileY = Math.floor(nativeTopLeftY / TILE_SIZE);
+    const maxTileY = Math.floor(
+      (nativeTopLeftY + viewport.height / overzoomScale) / TILE_SIZE
+    );
+
+    const list: Array<{
+      key: string;
+      url: string;
+      left: number;
+      top: number;
+    }> = [];
+
+    for (let ty = minTileY; ty <= maxTileY; ty += 1) {
+      if (ty < 0 || ty >= numTiles) continue;
+      for (let tx = minTileX; tx <= maxTileX; tx += 1) {
+        const wrappedX = ((tx % numTiles) + numTiles) % numTiles;
+        const key = `${nativeZoom}/${ty}/${wrappedX}`;
+        list.push({
+          key: `${key}:${tx}`,
+          url: `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${nativeZoom}/${ty}/${wrappedX}`,
+          left: tx * TILE_SIZE - nativeCenterWorld.x,
+          top: ty * TILE_SIZE - nativeCenterWorld.y,
+        });
+      }
+    }
+    return list;
+  }, [
+    nativeCenterWorld.x,
+    nativeCenterWorld.y,
+    nativeTopLeftX,
+    nativeTopLeftY,
+    nativeZoom,
+    overzoomScale,
+    viewport.height,
+    viewport.width,
+  ]);
+
+  function projectToViewport(pos: { lat: number; lng: number }): {
+    x: number;
+    y: number;
+  } {
+    const world = latLngToWorldPx(pos.lat, pos.lng, zoom);
+    return {
+      x: world.x - topLeftWorldX,
+      y: world.y - topLeftWorldY,
+    };
+  }
+
+  function handleTileLoad(tileKey: string) {
+    tileStatsRef.current.loaded.add(tileKey);
+    tileStatsRef.current.failed.delete(tileKey);
+  }
+
+  function handleTileError(tileKey: string) {
+    tileStatsRef.current.failed.add(tileKey);
+    if (
+      !tileStatsRef.current.triggeredFallback &&
+      tileStatsRef.current.loaded.size === 0 &&
+      tileStatsRef.current.failed.size >= 4
+    ) {
+      tileStatsRef.current.triggeredFallback = true;
+      onTileFailure();
+    }
+  }
+
+  function handlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const startWorld = latLngToWorldPx(center.lat, center.lng, zoom);
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startWorldX: startWorld.x,
+      startWorldY: startWorld.y,
+    };
+    setIsDragging(true);
+  }
+
+  function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    setCenter(
+      worldPxToLatLng(drag.startWorldX - dx, drag.startWorldY - dy, zoom)
+    );
+  }
+
+  function handlePointerUp(e: React.PointerEvent<HTMLDivElement>) {
+    if (dragRef.current?.pointerId === e.pointerId) {
+      dragRef.current = null;
+      setIsDragging(false);
+    }
+  }
+
+  const routeFromScreen = activeRouteOrigin
+    ? projectToViewport(activeRouteOrigin.position)
+    : null;
+  const routeToScreen = activeRouteDest
+    ? projectToViewport(activeRouteDest.position)
+    : null;
+
+  return (
+    <div
+      ref={containerRef}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+      role="region"
+      aria-label="Interactive Esri satellite map of Noamundi Iron Ore Mine"
+      className={`relative w-full h-full bg-[#14233C] overflow-hidden select-none touch-none ${
+        isDragging ? 'cursor-grabbing' : 'cursor-grab'
+      }`}
+    >
+      {/* Esri World Imagery Tile Grid (native up to Zoom 18, CSS-scaled overzoom for 19–20) */}
+      <div className="absolute inset-0 pointer-events-none">
+        <div
+          style={{
+            left: `${viewport.width / 2}px`,
+            top: `${viewport.height / 2}px`,
+            transform: `scale(${overzoomScale})`,
+            transformOrigin: '0 0',
+          }}
+          className="absolute will-change-transform"
+        >
+          {tiles.map((tile) => (
+            <img
+              key={tile.key}
+              src={tile.url}
+              alt=""
+              draggable={false}
+              referrerPolicy="no-referrer"
+              onLoad={() => handleTileLoad(tile.key)}
+              onError={() => handleTileError(tile.key)}
+              style={{
+                left: `${tile.left}px`,
+                top: `${tile.top}px`,
+                width: `${TILE_SIZE}px`,
+                height: `${TILE_SIZE}px`,
+                imageRendering: 'auto',
+              }}
+              className="absolute max-w-none block"
+            />
+          ))}
+        </div>
+        {/* Subtle warm-navy vignette for crisp marker legibility over sunlit red laterite */}
+        <div className="absolute inset-0 bg-[#14233C]/15" />
+      </div>
+
+      {/* Animated #E8C58E Dispatch Route Polyline Overlay */}
+      {routeFromScreen && routeToScreen ? (
+        <svg
+          width={viewport.width}
+          height={viewport.height}
+          className="absolute inset-0 pointer-events-none z-10"
+        >
+          <line
+            x1={routeFromScreen.x}
+            y1={routeFromScreen.y}
+            x2={routeToScreen.x}
+            y2={routeToScreen.y}
+            stroke="#14233C"
+            strokeWidth="7"
+            strokeOpacity="0.6"
+            strokeLinecap="round"
+          />
+          <line
+            x1={routeFromScreen.x}
+            y1={routeFromScreen.y}
+            x2={routeToScreen.x}
+            y2={routeToScreen.y}
+            stroke="#E8C58E"
+            strokeWidth="3.5"
+            strokeDasharray="9 5"
+            strokeLinecap="round"
+            className="animate-route-dash"
+          />
+          <circle
+            cx={routeFromScreen.x}
+            cy={routeFromScreen.y}
+            r="19"
+            fill="none"
+            stroke="#E8C58E"
+            strokeWidth="1.75"
+            strokeDasharray="3 3"
+          />
+          <circle
+            cx={routeToScreen.x}
+            cy={routeToScreen.y}
+            r="22"
+            fill="none"
+            stroke="#E8C58E"
+            strokeWidth="2.25"
+          />
+        </svg>
+      ) : null}
+
+      {/* Exact Lat/Lng Interactive PinBadge Markers */}
+      {visiblePins.map((pin) => {
+        const pt = projectToViewport(pin.position);
+        const isSelected = pin.id === selectedPinId;
+        return (
+          <button
+            key={pin.id}
+            type="button"
+            onClick={() => onSelectPin(pin.id)}
+            aria-label={`${pin.code} ${pin.name}`}
+            aria-pressed={isSelected}
+            style={{
+              left: `${pt.x}px`,
+              top: `${pt.y}px`,
+            }}
+            className={`absolute -translate-x-1/2 -translate-y-1/2 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#E8C58E] rounded-full ${
+              isSelected ? 'z-30' : 'z-20'
+            }`}
+          >
+            <PinBadge pin={pin} isSelected={isSelected} />
+          </button>
+        );
+      })}
+
+      {/* Top-Left Live Satellite Status & Layer Switch */}
+      <div className="absolute top-3 left-3 z-30 flex flex-wrap items-center gap-2">
+        <div className="inline-flex items-center gap-1.5 bg-[#0D1729]/90 border border-[#2A3F5F] text-[#E8C58E] px-3 py-1.5 rounded-[8px] text-[11px] font-mono">
+          <Globe className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+          <span>
+            Esri World Imagery · Zoom {zoom}
+            {overzoomScale > 1 ? ` (${overzoomScale}× Digital)` : ''}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onSwitchToTopo}
+          className="inline-flex items-center gap-1.5 bg-[#FFFDF9]/95 hover:bg-[#FAF7F0] border border-[#E5DEC9] text-[#14233C] px-2.5 py-1.5 rounded-[8px] text-[11px] font-semibold cursor-pointer shadow-xs transition-colors"
+        >
+          <Layers className="w-3.5 h-3.5 text-[#B84A27]" aria-hidden="true" />
+          <span>Offline Topo View</span>
+        </button>
+      </div>
+
+      {/* Top-Right Pan/Zoom Controls */}
+      <div className="absolute top-3 right-3 z-30 flex flex-col gap-1.5">
+        <button
+          type="button"
+          onClick={() => setZoom((z) => Math.min(MAX_ZOOM, z + 1))}
+          disabled={zoom >= MAX_ZOOM}
+          aria-label="Zoom in satellite map"
+          className="w-9 h-9 rounded-[9px] bg-[#FFFDF9]/95 hover:bg-[#FAF7F0] border border-[#E5DEC9] text-[#14233C] flex items-center justify-center shadow-sm cursor-pointer disabled:opacity-50"
+        >
+          <Plus className="w-4 h-4" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setZoom((z) => Math.max(MIN_ZOOM, z - 1))}
+          disabled={zoom <= MIN_ZOOM}
+          aria-label="Zoom out satellite map"
+          className="w-9 h-9 rounded-[9px] bg-[#FFFDF9]/95 hover:bg-[#FAF7F0] border border-[#E5DEC9] text-[#14233C] flex items-center justify-center shadow-sm cursor-pointer disabled:opacity-50"
+        >
+          <Minus className="w-4 h-4" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setCenter(NOAMUNDI_MINE_CENTER);
+            setZoom(DEFAULT_ZOOM);
+          }}
+          aria-label="Recenter on Noamundi Iron Ore Mine"
+          title="Recenter on Noamundi (22.1550° N, 85.5150° E)"
+          className="w-9 h-9 rounded-[9px] bg-[#FFFDF9]/95 hover:bg-[#FAF7F0] border border-[#E5DEC9] text-[#14233C] flex items-center justify-center shadow-sm cursor-pointer"
+        >
+          <LocateFixed className="w-4 h-4 text-[#B84A27]" aria-hidden="true" />
+        </button>
+      </div>
+
+      {/* Standard Esri Attribution */}
+      <div className="absolute bottom-0 right-0 z-30 bg-[#0D1729]/85 text-[#E5DEC9] px-2.5 py-1 rounded-tl-[8px] text-[10px] leading-tight pointer-events-none">
+        Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community
+      </div>
+    </div>
+  );
 }
 
 function OfflineTopographicMap({
@@ -393,6 +570,8 @@ function OfflineTopographicMap({
   activeRouteOrigin,
   activeRouteDest,
   reasonLabel,
+  canSwitchToSatellite,
+  onSwitchToSatellite,
 }: {
   visiblePins: MineZonePin[];
   selectedPinId: string;
@@ -400,6 +579,8 @@ function OfflineTopographicMap({
   activeRouteOrigin: MineZonePin | null;
   activeRouteDest: MineZonePin | null;
   reasonLabel: string;
+  canSwitchToSatellite: boolean;
+  onSwitchToSatellite: () => void;
 }) {
   const routeFromPt = activeRouteOrigin
     ? projectLatLngToSvg(activeRouteOrigin.position)
@@ -408,7 +589,6 @@ function OfflineTopographicMap({
     ? projectLatLngToSvg(activeRouteDest.position)
     : null;
 
-  // Compute haul-road segments connecting mine zones
   const crusherPt = projectLatLngToSvg(NOAMUNDI_MAP_PINS[3].position); // CR-01
   const sectorBPt = projectLatLngToSvg(NOAMUNDI_MAP_PINS[2].position); // HR-SB
   const hill1Pt = projectLatLngToSvg(NOAMUNDI_MAP_PINS[0].position); // H1-B3
@@ -423,7 +603,7 @@ function OfflineTopographicMap({
         viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
         preserveAspectRatio="none"
         role="img"
-        aria-label="Noamundi Iron Ore Mine interactive topographic sector map"
+        aria-label="Noamundi Iron Ore Mine calibrated offline topographic sector map"
         className="w-full h-full block"
       >
         <defs>
@@ -435,7 +615,7 @@ function OfflineTopographicMap({
 
         <rect width={SVG_WIDTH} height={SVG_HEIGHT} fill="#14233C" />
 
-        {/* Subtle topographic terrain glows */}
+        {/* Topographic terrain glows */}
         <ellipse cx={hill1Pt.x} cy={hill1Pt.y} rx="145" ry="95" fill="url(#hill-warm-glow)" />
         <ellipse cx={hill2Pt.x} cy={hill2Pt.y} rx="140" ry="88" fill="url(#hill-warm-glow)" />
 
@@ -631,9 +811,21 @@ function OfflineTopographicMap({
         );
       })}
 
-      {/* Cartographic Mode Corner Stamp */}
-      <div className="absolute top-3 left-3 z-10 bg-[#0D1729]/85 border border-[#2A3F5F] text-[#E8C58E] px-3 py-1.5 rounded-[8px] text-[11px] font-mono pointer-events-none">
-        {reasonLabel}
+      {/* Cartographic Mode Stamp & Optional Return to Satellite */}
+      <div className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-2">
+        <div className="bg-[#0D1729]/90 border border-[#2A3F5F] text-[#E8C58E] px-3 py-1.5 rounded-[8px] text-[11px] font-mono pointer-events-none">
+          {reasonLabel}
+        </div>
+        {canSwitchToSatellite ? (
+          <button
+            type="button"
+            onClick={onSwitchToSatellite}
+            className="inline-flex items-center gap-1.5 bg-[#FFFDF9]/95 hover:bg-[#FAF7F0] border border-[#E5DEC9] text-[#14233C] px-2.5 py-1.5 rounded-[8px] text-[11px] font-semibold cursor-pointer shadow-xs transition-colors"
+          >
+            <Globe className="w-3.5 h-3.5 text-[#1E6B52]" aria-hidden="true" />
+            <span>Esri Satellite View</span>
+          </button>
+        ) : null}
       </div>
     </div>
   );
@@ -653,20 +845,34 @@ export function NoamundiMapTab({
   const [vehicleRole, setVehicleRole] = useState<
     'Water Tanker #04' | 'Safety Supervisor'
   >('Water Tanker #04');
-  const [dispatchNonce, setDispatchNonce] = useState(0);
-  const [routeLoading, setRouteLoading] = useState(false);
   const [routeResult, setRouteResult] = useState<RouteResultInfo | null>(null);
   const [routeError, setRouteError] = useState<string | null>(null);
-  const [mapsFailed, setMapsFailed] = useState(false);
-  const [svgActiveRoute, setSvgActiveRoute] = useState<{
+
+  const [browserOnline, setBrowserOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [tileLoadFailed, setTileLoadFailed] = useState(false);
+  const [manualLayer, setManualLayer] = useState<'auto' | 'satellite' | 'topo'>(
+    'auto'
+  );
+  const [activeRoute, setActiveRoute] = useState<{
     originId: string;
     destId: string;
   } | null>(null);
 
   useEffect(() => {
-    const handleQuota = () => setMapsFailed(true);
-    window.addEventListener('gmp-quota-exceeded', handleQuota);
-    return () => window.removeEventListener('gmp-quota-exceeded', handleQuota);
+    const handleOnline = () => {
+      setBrowserOnline(true);
+      setTileLoadFailed(false);
+    };
+    const handleOffline = () => setBrowserOnline(false);
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
   }, []);
 
   useEffect(() => {
@@ -684,7 +890,9 @@ export function NoamundiMapTab({
     });
   }, [targetPinId]);
 
-  const useSvgCartography = mode === 'offline' || !MAPS_API_KEY || mapsFailed;
+  const isOnlineCapable = (mode === 'live' || browserOnline) && !tileLoadFailed;
+  const showEsriSatellite =
+    manualLayer === 'topo' ? false : isOnlineCapable;
 
   const visiblePins = useMemo(() => {
     const filtered =
@@ -701,40 +909,17 @@ export function NoamundiMapTab({
   const destPin =
     NOAMUNDI_MAP_PINS.find((p) => p.id === destPinId) ?? NOAMUNDI_MAP_PINS[2];
 
-  const svgOriginPin = svgActiveRoute
-    ? NOAMUNDI_MAP_PINS.find((p) => p.id === svgActiveRoute.originId) ?? null
+  const activeRouteOrigin = activeRoute
+    ? NOAMUNDI_MAP_PINS.find((p) => p.id === activeRoute.originId) ?? null
     : null;
-  const svgDestPin = svgActiveRoute
-    ? NOAMUNDI_MAP_PINS.find((p) => p.id === svgActiveRoute.destId) ?? null
+  const activeRouteDest = activeRoute
+    ? NOAMUNDI_MAP_PINS.find((p) => p.id === activeRoute.destId) ?? null
     : null;
 
   function handleSelectPin(pinId: string) {
     setSelectedPinId(pinId);
     if (pinId !== originPinId) {
       setDestPinId(pinId);
-    }
-  }
-
-  function handleRouteCallback(
-    info: RouteResultInfo | null,
-    err: string | null
-  ) {
-    setRouteResult(info);
-    setRouteError(err);
-    if (info) {
-      onRouteDispatched({
-        id: `RTE-${Date.now().toString().slice(-4)}`,
-        vehicleRole,
-        fromName: originPin.code,
-        toName: destPin.code,
-        distanceText: `${info.distanceLabel} · ${info.durationLabel}`,
-        dispatchedAt:
-          new Date().toLocaleTimeString('en-IN', {
-            hour: '2-digit',
-            minute: '2-digit',
-            hour12: false,
-          }) + ' IST',
-      });
     }
   }
 
@@ -745,31 +930,40 @@ export function NoamundiMapTab({
     }
     setRouteError(null);
 
-    if (useSvgCartography) {
-      const distM = haversineMeters(originPin.position, destPin.position);
-      const distKm = (distM / 1000).toFixed(2);
-      const estMinutes = Math.max(2, Math.round((distM / 1000 / 18) * 60));
-      setSvgActiveRoute({ originId: originPin.id, destId: destPin.id });
-      handleRouteCallback(
-        {
-          distanceLabel: `${distKm} km`,
-          durationLabel: `${estMinutes} min`,
-          modeNote: 'Offline topographic haul corridor (18 km/h avg mine speed)',
-        },
-        null
-      );
-      return;
-    }
+    const distM = haversineMeters(originPin.position, destPin.position);
+    const distKm = (distM / 1000).toFixed(2);
+    const estMinutes = Math.max(2, Math.round((distM / 1000 / 18) * 60));
 
-    setDispatchNonce((n) => n + 1);
+    const info: RouteResultInfo = {
+      distanceLabel: `${distKm} km`,
+      durationLabel: `${estMinutes} min`,
+      modeNote: showEsriSatellite
+        ? 'Esri satellite mine haul corridor (18 km/h avg speed)'
+        : 'Offline topographic haul corridor (18 km/h avg mine speed)',
+    };
+
+    setActiveRoute({ originId: originPin.id, destId: destPin.id });
+    setRouteResult(info);
+    onRouteDispatched({
+      id: `RTE-${Date.now().toString().slice(-4)}`,
+      vehicleRole,
+      fromName: originPin.code,
+      toName: destPin.code,
+      distanceText: `${info.distanceLabel} · ${info.durationLabel}`,
+      dispatchedAt:
+        new Date().toLocaleTimeString('en-IN', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        }) + ' IST',
+    });
   }
 
-  const svgReasonLabel =
-    mode === 'offline'
+  const topoReasonLabel = tileLoadFailed
+    ? 'Offline Topographic Fallback · Satellite Tiles Unavailable'
+    : !browserOnline
       ? 'Offline Topographic Sector Map · Haversine Haul Routing'
-      : mapsFailed
-        ? 'Topographic Fallback Map · Live Maps Unavailable'
-        : 'Topographic Sector Map · Offline-Ready Cartography';
+      : 'Calibrated Topographic Sector Map · Haversine Haul Routing';
 
   return (
     <section aria-labelledby="noamundi-map-heading" className="space-y-4">
@@ -819,58 +1013,30 @@ export function NoamundiMapTab({
         {/* Map Frame */}
         <div className="lg:col-span-8 bg-[#FFFDF9] border border-[#E5DEC9] rounded-[16px] overflow-hidden shadow-[0_2px_10px_rgba(20,35,60,0.04)]">
           <div className="relative w-full h-[400px] lg:h-[490px] bg-[#14233C]">
-            {useSvgCartography ? (
+            {showEsriSatellite ? (
+              <EsriSatelliteMap
+                visiblePins={visiblePins}
+                selectedPinId={selectedPin.id}
+                onSelectPin={handleSelectPin}
+                activeRouteOrigin={activeRouteOrigin}
+                activeRouteDest={activeRouteDest}
+                onTileFailure={() => setTileLoadFailed(true)}
+                onSwitchToTopo={() => setManualLayer('topo')}
+              />
+            ) : (
               <OfflineTopographicMap
                 visiblePins={visiblePins}
                 selectedPinId={selectedPin.id}
                 onSelectPin={handleSelectPin}
-                activeRouteOrigin={svgOriginPin}
-                activeRouteDest={svgDestPin}
-                reasonLabel={svgReasonLabel}
+                activeRouteOrigin={activeRouteOrigin}
+                activeRouteDest={activeRouteDest}
+                reasonLabel={topoReasonLabel}
+                canSwitchToSatellite={browserOnline}
+                onSwitchToSatellite={() => {
+                  setTileLoadFailed(false);
+                  setManualLayer('satellite');
+                }}
               />
-            ) : (
-              <APIProvider
-                apiKey={MAPS_API_KEY!}
-                libraries={['marker', 'routes']}
-                language="en"
-                region="IN"
-              >
-                <MapFailureListener onFailure={() => setMapsFailed(true)} />
-                <GoogleMap
-                  defaultCenter={NOAMUNDI_MINE_CENTER}
-                  defaultZoom={14}
-                  mapTypeId="hybrid"
-                  mapId="DEMO_MAP_ID"
-                  gestureHandling="greedy"
-                  internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-                  className="w-full h-full"
-                >
-                  {visiblePins.map((pin, idx) => {
-                    const isSelected = pin.id === selectedPin.id;
-                    return (
-                      <AdvancedMarker
-                        key={pin.id}
-                        position={pin.position}
-                        title={pin.name}
-                        zIndex={isSelected ? 1000 : idx + 1}
-                        onClick={() => handleSelectPin(pin.id)}
-                      >
-                        <PinBadge pin={pin} isSelected={isSelected} />
-                      </AdvancedMarker>
-                    );
-                  })}
-
-                  <MineRouteOverlay
-                    originLat={dispatchNonce > 0 ? originPin.position.lat : null}
-                    originLng={dispatchNonce > 0 ? originPin.position.lng : null}
-                    destLat={dispatchNonce > 0 ? destPin.position.lat : null}
-                    destLng={dispatchNonce > 0 ? destPin.position.lng : null}
-                    dispatchNonce={dispatchNonce}
-                    onResult={handleRouteCallback}
-                    onLoadingChange={setRouteLoading}
-                  />
-                </GoogleMap>
-              </APIProvider>
             )}
           </div>
 
@@ -1062,15 +1228,10 @@ export function NoamundiMapTab({
             <button
               type="button"
               onClick={handleComputeRoute}
-              disabled={routeLoading}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-[10px] bg-[#B84A27] hover:bg-[#9C3D1E] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 shadow-xs"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-[10px] bg-[#B84A27] hover:bg-[#9C3D1E] text-white text-xs font-semibold transition-colors cursor-pointer shadow-xs"
             >
               <Navigation className="w-4 h-4" aria-hidden="true" />
-              <span>
-                {routeLoading
-                  ? 'Computing Route...'
-                  : `Route ${vehicleRole} Between Pins`}
-              </span>
+              <span>Route {vehicleRole} Between Pins</span>
             </button>
 
             {routeError ? (
